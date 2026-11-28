@@ -58,6 +58,7 @@ class TransactionJournal:
         self.lock = asyncio.Lock()
         self.lastCheck = 0.0
         self.broadcasting=set()
+        self.createdHere=set()  # Only restart recovery may abandon an unsent intent.
 
     async def rpcCall(self, method, params):
         return await self.rpc.call(method, params)
@@ -148,6 +149,7 @@ class TransactionJournal:
             except BaseException:
                 if self.store.db.in_transaction:self.store.db.rollback()
                 raise
+            self.createdHere.add(intentId)
             return dict(self.store.db.execute('SELECT * FROM transactions WHERE intentId=?',(intentId,)).fetchone())
 
     async def broadcast(self,intentId):
@@ -222,6 +224,12 @@ class TransactionJournal:
                 receipt=await self.rpcCall('eth_getTransactionReceipt',[row['txHash']])
             except RuntimeError:
                 continue
+            # A send can finish while the receipt RPC is in flight. Never
+            # make a transition based on the pre-await row.
+            current=self.store.db.execute('SELECT * FROM transactions WHERE intentId=?',(row['intentId'],)).fetchone()
+            if current is None or current['state'] not in ('SIGNED','SENT','UNCERTAIN','REJECTED','STUCK'):
+                continue
+            row=current
             if receipt:
                 if cleanTiming(self.store) and (receipt.get('transactionHash','').lower()!=row['txHash'].lower()
                         or receipt.get('from','').lower()!=self.account.address.lower()
@@ -242,7 +250,9 @@ class TransactionJournal:
                 continue
             elif cleanTiming(self.store) and row['kind'] in ('BUY','PROBE_BUY'):
                 if row['state']=='SIGNED' and not row['lastBroadcast']:
-                    self.store.db.execute("UPDATE transactions SET state='EXPIRED_UNSENT',reason='RESTART_UNSIGNED_INTENT' WHERE intentId=?",(row['intentId'],))
+                    if row['intentId'] not in self.createdHere:
+                        self.store.db.execute("UPDATE transactions SET state='EXPIRED_UNSENT',reason='RESTART_UNSIGNED_INTENT' WHERE intentId=? AND state='SIGNED' AND lastBroadcast=0",(row['intentId'],))
+                    continue
                 # Report an unresolved submission without resending, freeing its
                 # nonce, or declaring failure. Receipts remain authoritative.
                 elif now-row['createdAt']>120 and row['state']!='STUCK':

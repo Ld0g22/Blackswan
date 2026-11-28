@@ -514,6 +514,7 @@ class LiveExecutor:
         self.jobs=set()
         self.active=set()
         self.exitReady=set()
+        self.entryDispatchCursor=None
         self.lastStatus=0.0
         self.intakeLock=asyncio.Lock()
         self.exitThresholds=(EARLY_TRIGGER_MULTIPLES.copy() if store.flexEarly else {})
@@ -528,7 +529,7 @@ class LiveExecutor:
             for existing in store.db.execute("SELECT selectionId FROM positions").fetchall():
                 store.seedExitStages(existing["selectionId"])
         self.lamb=LambGate(self,receiptTransfers,waitBlocks=store.probeWaitBlocks) if store.sacrifice else None
-        self.venueWatcher=HeldVenueWatcher(self) if store.sacrifice else None
+        self.venueWatcher=HeldVenueWatcher(self) if store.sacrifice or cleanTiming(store) else None
         self.lastVenueCheck=0.0
         self.manual=ManualExitEngine(self,receiptTransfers) if (store.oneFifty or store.twoFifty or store.oneTwenty2x or store.flexLamb or store.configuredCampaign is not None) else None
         self.finance=CampaignFinance(store,rpc,fx,tx.account.address) if (store.flexPilot or store.configuredCampaign is not None) else None
@@ -797,11 +798,17 @@ class LiveExecutor:
                 if status!='PROBE_CONFIRMED':raise RuntimeError('NO_CONFIRMED_SACRIFICE')
                 sacrifice=lamb.row(selectionId)
                 if not sacrifice:raise RuntimeError('PROBE_RECEIPT_EVIDENCE_MISSING')
+                # Optional activity collection proceeds within this same bounded
+                # job; incomplete evidence is not a failed survival decision.
+                if lamb.activity is not None and len(lamb.activity.rows(selectionId))!=5:
+                    await lamb.collectActivity(row)
+                    if len(lamb.activity.rows(selectionId))!=5:return
                 target=await lamb.blockGateReady(selectionId,sacrifice)
                 if target is None:return
                 if lamb.activity is not None:
                     _,_,receiptBlock=lamb.probeReceipt(selectionId,sacrifice)
                     verdict,count=await lamb.activity.evaluate(row,receiptBlock)
+                    if verdict=='UNKNOWN':return
                     if verdict!='PASS':
                         raise RuntimeError('PROBE_ACTIVITY_'+str(verdict))
             if not self.store.canSpend(kind):raise RuntimeError('CAMPAIGN_SPEND_LIMIT')
@@ -1378,6 +1385,27 @@ class LiveExecutor:
         self.jobs.add(task)
         task.add_done_callback(self.jobs.discard)
 
+    def scheduleCleanEntries(self):
+        """Bound concurrent entry preparation; rotate over pending rows fairly.
+        No new time budget or queue expiry, no per-token sleep.
+        """
+        if self.store.get('intakeState','OPEN')!='OPEN':return
+        slots=4-sum(key.startswith('ENTRY:') for key in self.active)
+        if slots<=0:return
+        rows=self.store.db.execute("""SELECT * FROM selections
+            WHERE status IN ('QUEUED','PROBE_CONFIRMED','LAMB_QUEUED')
+            ORDER BY decisionAt,selectionId""").fetchall()
+        if not rows:return
+        cursor=getattr(self,'entryDispatchCursor',None)
+        start=next((i+1 for i,r in enumerate(rows) if r['selectionId']==cursor),0)
+        for row in rows[start:]+rows[:start]:
+            key='ENTRY:'+row['selectionId']
+            if key in self.active:continue
+            self.spawn(key,self.processEntry(row))
+            self.entryDispatchCursor=row['selectionId']
+            slots-=1
+            if slots<=0:break
+
     async def run(self):
         assert int(await self.rpc.call('eth_chainId',[]),16)==4663
         await self.fx.get()
@@ -1413,7 +1441,7 @@ class LiveExecutor:
                 await self.reconcileReceipts()
             if self.manual:self.manual.tick()
             now=time.time()
-            if self.lamb and self.store.get('intakeState','OPEN')=='CLOSED' and now-self.lastVenueCheck>=0.4:
+            if self.venueWatcher is not None and self.store.get('intakeState','OPEN')=='CLOSED' and now-self.lastVenueCheck>=0.4:
                 self.lastVenueCheck=now
                 self.spawn('HELD_VENUES',self.venueWatcher.scanOnce())
             # A latched threshold creates an urgent sale obligation. Launch
@@ -1459,7 +1487,9 @@ class LiveExecutor:
                         self.spawn('APPROVE:'+position['selectionId'],
                                    self.preApprove(position))
             approvalActive=any(key.startswith('APPROVE:') for key in self.active)
-            if cleanTiming(self.store) or canonicalTiming(self.store):
+            if cleanTiming(self.store):
+                self.scheduleCleanEntries()
+            elif canonicalTiming(self.store):
                 if self.store.get('intakeState','OPEN')=='OPEN':
                     for row in self.store.db.execute("SELECT * FROM selections WHERE status IN ('QUEUED','PROBE_CONFIRMED','LAMB_QUEUED') ORDER BY CASE status WHEN 'QUEUED' THEN 0 WHEN 'PROBE_CONFIRMED' THEN 1 ELSE 2 END,decisionAt").fetchall():
                         if self.lamb is not None and self.lamb.activity is not None and row['status']=='PROBE_CONFIRMED':
