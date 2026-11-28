@@ -40,7 +40,7 @@ def chooseRunDirectory(runDir,latestBase):
     base=Path(latestBase).expanduser().resolve()
     if not base.is_dir():
         raise ValueError("RUN_DIRECTORY_NOT_FOUND")
-    choices=[p for pattern in ("configured_v3_*","concentration_shadow_*")
+    choices=[p for pattern in ("configured_v[34]_*","concentration_shadow_*")
              for p in base.glob(pattern) if p.is_dir()]
     if not choices:
         raise ValueError("RUN_DIRECTORY_NOT_FOUND: no configured/shadow campaign")
@@ -52,7 +52,7 @@ def nextNewRun(dataDir,seen):
     base=Path(dataDir).expanduser().resolve()
     if not base.is_dir():
         return None
-    matches=[p.resolve() for p in base.glob("configured_v3_*")
+    matches=[p.resolve() for p in base.glob("configured_v[34]_*")
              if p.is_dir() and p.resolve() not in seen]
     return min(matches,key=lambda p:(p.stat().st_mtime,p.name)) if matches else None
 
@@ -84,9 +84,9 @@ def nextKey():
 def parseArgs(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     location=parser.add_mutually_exclusive_group(required=True)
-    location.add_argument("--run-dir",type=Path,help="Exact data/configured_v3_* or concentration_shadow_* run directory")
+    location.add_argument("--run-dir",type=Path,help="Exact data/configured_v[34]_* or concentration_shadow_* run directory")
     location.add_argument("--latest",action="store_true",help="Pick newest configured or concentration shadow run; displays full chosen path")
-    location.add_argument("--follow-new",action="store_true",help="Start monitor BEFORE arming; attach to the next NEW configured_v3_* campaign")
+    location.add_argument("--follow-new",action="store_true",help="Start monitor BEFORE arming; attach to the next NEW configured_v[34]_* campaign")
     parser.add_argument("--data-dir",type=Path,default=Path("data"))
     parser.add_argument("--view",choices=PAGES,default="overview")
     parser.add_argument("--interval",type=float,default=.5,help="Refresh period seconds (0.25–30, default 0.5)")
@@ -109,7 +109,7 @@ def run(argv=None):
     args=parseArgs(argv)
     waiting=args.follow_new
     followBase=args.data_dir.expanduser().resolve()
-    seen={p.resolve() for p in followBase.glob("configured_v3_*") if p.is_dir()}
+    seen={p.resolve() for p in followBase.glob("configured_v[34]_*") if p.is_dir()}
     try:
         directory=(followBase if waiting else
                    chooseRunDirectory(args.run_dir,args.data_dir if args.latest else None))
@@ -144,7 +144,7 @@ def run(argv=None):
                         view=readSnapshot(directory,**kwargs)
                         if waiting:
                             view["mode"]="WAITING_FOR_NEW_CAMPAIGN"
-                            view["warnings"].append("MONITOR ARMED FOR OBSERVATION ONLY: awaiting a fresh configured_v3_* folder")
+                            view["warnings"].append("MONITOR ARMED FOR OBSERVATION ONLY: awaiting a fresh configured_v[34]_* folder")
                         # A partially read journal must never look like a clean
                         # empty campaign. Keep prior data and visibly mark stale.
                         trouble=[w for w in view["warnings"]

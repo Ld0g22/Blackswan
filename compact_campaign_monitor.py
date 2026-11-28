@@ -206,10 +206,11 @@ def overview(view,width=160):
         grid.add_row(left,right)
         reasonSection=grid
     else:reasonSection=Group(left,right)
-    recent=table(("TOKEN (FULL ADDRESS)","DECISION","LARGEST BUY %","REASON","EXECUTION"),(5,1,1,4,3))
+    buyingBlocks=(p.get("selector",{}).get("name") or view.get("inferredSelectorPolicy"))=="buyingBlocks"
+    recent=table(("TOKEN (FULL ADDRESS)","DECISION","BUY BLOCKS" if buyingBlocks else "LARGEST BUY %","REASON","EXECUTION"),(5,1,1,4,3))
     for row in view.get("opportunities",[])[:6]:
         recent.add_row(cell(row.get("token")),stateText(row.get("status")),
-            val(row.get("largestSharePct")),cell(row.get("selectorReason")),cell(row.get("whyNotBought")))
+            val(row.get("buyBlockCount") if buyingBlocks else row.get("largestSharePct")),cell(row.get("selectorReason")),cell(row.get("whyNotBought")))
     if not view.get("opportunities"):recent.add_row("No recorded opportunities","—","—","—","—")
     return Group(banner,run,detector,selector,health,quality,progress,probeStates,finance,alert,
                  title("POSITIONS — latest and peak full-entry-size quotes, not remaining liquidation value"),

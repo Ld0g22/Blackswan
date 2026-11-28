@@ -486,8 +486,13 @@ def readSnapshot(directory,now=None,limit=50,staleAfterSeconds=180):
                 executionStatus=execution.get("status") if execution else None,
                 executionReason=execution.get("reason") if execution else None,
                 whyNotBought=why,revokeReason=rev["reason"] if rev else None,
+                policyName=payload.get("policyName") or seMeta.get("selectorName"),
+                buyBlockCount=payload.get("buyBlockCount"),
+                minBuyingBlocks=payload.get("minBuyingBlocks"),
+                maxBuyingBlocks=payload.get("maxBuyingBlocks"),
                 decisionAt=d.get("decisionAt"),firstTradeAt=payload.get("firstTradeAt"),
-                windowEndAt=payload.get("windowEndAtExclusive"),
+                launchAt=payload.get("headerTimestamp"),
+                windowEndAt=payload.get("windowEndAtExclusive") or payload.get("deadline"),
                 decisionLagSeconds=payload.get("decisionLagSeconds"),
                 coverageComplete=payload.get("coverageComplete"),
                 buyTransactionCount=payload.get("buyTransactionCount"),
@@ -501,9 +506,10 @@ def readSnapshot(directory,now=None,limit=50,staleAfterSeconds=180):
         pending=safeRows(se,"SELECT eventKey,tokenKey,venueKey,source,detectedAt,data "
                          "FROM launches WHERE state='PENDING' ORDER BY detectedAt DESC LIMIT ?",
                          (limit,),view,"pending selector launches")
-        progress=safeRows(se,"SELECT eventKey,nextBlock,lastError FROM concentration_progress "
+        policyName=view.get("policy",{}).get("selector",{}).get("name") or seMeta.get("selectorName")
+        progress=(safeRows(se,"SELECT eventKey,nextBlock,lastError FROM concentration_progress "
                           "WHERE lastError IS NOT NULL ORDER BY nextBlock DESC LIMIT ?",
-                          (limit,),view,"concentration progress errors")
+                          (limit,),view,"concentration progress errors") if policyName=="concentration" or "concentration" in observedPolicies else [])
         errorsById={row["eventKey"]:row["lastError"] for row in progress}
         for row in pending:
             if row["eventKey"] in seen:continue
@@ -514,7 +520,8 @@ def readSnapshot(directory,now=None,limit=50,staleAfterSeconds=180):
                 venue=fullVenue(payload,row),source=row.get("source"),
                 detectedAt=row.get("detectedAt"),status="PENDING",
                 executionStatus=None,executionReason=None,
-                whyNotBought="WAITING_FOR_COMPLETE_FIRST_TRADE_WINDOW",
+                whyNotBought=("WAITING_FOR_COMPLETE_LAUNCH_WINDOW" if policyName=="buyingBlocks" else "WAITING_FOR_COMPLETE_FIRST_TRADE_WINDOW"),
+                policyName=policyName,buyBlockCount=None,minBuyingBlocks=None,maxBuyingBlocks=None,
                 revokeReason=revById.get(row["eventKey"],{}).get("reason"),
                 decisionAt=None,firstTradeAt=None,windowEndAt=None,
                 decisionLagSeconds=None,coverageComplete=False,
@@ -606,7 +613,7 @@ def readSnapshot(directory,now=None,limit=50,staleAfterSeconds=180):
                     token=row["token"],txHash=None))
             if asDecimal(row["decisionLagSeconds"]) is not None and asDecimal(row["decisionLagSeconds"])>15:
                 view["alerts"].append(dict(level="WARNING",source="LATENCY",
-                    message="Concentration decision past actionable 15s lag: "+str(row["decisionLagSeconds"])+"s",
+                    message="Concentration decision lag exceeded 15s (measurement, not an entry deadline): "+str(row["decisionLagSeconds"])+"s",
                     at=row["decisionAt"],token=row["token"],txHash=None))
         for row in transactionRows:
             if row["state"] in ("UNCERTAIN","STUCK","REJECTED","REVERTED"):

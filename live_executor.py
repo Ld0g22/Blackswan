@@ -56,6 +56,14 @@ def nextInterval(lastGrowth, now):
     return COLD_SECONDS if now-lastGrowth>=COLD_AFTER else HOT_SECONDS
 
 
+def paidAttemptLimitReached(store,attempts):
+    """Retain the existing paid-revert protection, not an arbitrary count
+    of abandoned, confirmed or never-submitted orders."""
+    if cleanTiming(store):
+        return sum(t['state']=='REVERTED' for t in attempts)>=3
+    return len(attempts)>=3
+
+
 class ExecutionStore:
     def __init__(self,path,sacrifice=False,probeWaitBlocks=None,oneFifty=False,twoFifty=False,twoFifty2x=False,oneTwenty2x=False,flexLamb=False,flexBuyGbp=None,flexMaxPurchases=None,flexWalletAddress=None,probeMaxBuyingBlocks=None,flexPilot=False,flexEarly=False,configuredCampaign=None):
         self.configuredCampaign=validateCampaign(configuredCampaign) if configuredCampaign is not None else None
@@ -1181,7 +1189,7 @@ class LiveExecutor:
             action='APPROVE_'+approval[0]+'_'+approval[2].lower()
             history=self.store.transactions(selectionId,action)
             if any(t['state'] in ('SIGNED','SENT','UNCERTAIN','REJECTED','STUCK') for t in history):return
-            if len(history)>=3:return
+            if paidAttemptLimitReached(self.store,history):return
             tx=await self.tx.create('approve:'+selectionId+':'+action+':'+str(len(history)+1),
                           selectionId,action,self.swaps.buildApproval(approval))
             state=await self.tx.broadcast(tx['intentId'])
@@ -1266,7 +1274,7 @@ class LiveExecutor:
                 action='APPROVE_'+approval[0]+'_'+approval[2].lower()
                 history=self.store.transactions(selectionId,action)
                 if any(t['state'] in ('SIGNED','SENT','UNCERTAIN','REJECTED','STUCK') for t in history):return
-                if len(history)>=3:raise RuntimeError('TOKEN_APPROVAL_RETRIES_EXHAUSTED')
+                if paidAttemptLimitReached(self.store,history):raise RuntimeError('TOKEN_APPROVAL_REVERT_LIMIT_REACHED' if clean else 'TOKEN_APPROVAL_RETRIES_EXHAUSTED')
                 approvalTx=self.swaps.buildApproval(approval)
                 intent='approve:'+selectionId+':'+action+':'+str(len(history)+1)
                 if manual and manual.active(selectionId):return
@@ -1275,8 +1283,8 @@ class LiveExecutor:
                 state=await self.tx.broadcast(tx['intentId'])
                 print('APPROVAL',token,approval[0],approval[2],'state='+str(state),flush=True)
                 return
-            if len(attempts)>=3:
-                raise RuntimeError('SALE_RETRIES_EXHAUSTED')
+            if paidAttemptLimitReached(self.store,attempts):
+                raise RuntimeError('SALE_REVERT_LIMIT_REACHED' if clean else 'SALE_RETRIES_EXHAUSTED')
             swapTx=self.swaps.build(quote,amount,self.tx.account.address)
             intent='sell:'+selectionId+':'+str(stage)+':'+str(len(attempts)+1)
             if manual and manual.active(selectionId):return
