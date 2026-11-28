@@ -81,3 +81,74 @@ class SharedEntryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.status(),"BUY_PENDING")
         self.assertEqual(c.routes.quoteCalls,2)
         self.assertEqual(len(c.owner.tx.signed),2)
+
+class SharedJournalTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from test_concentration_entry_timing import JournalDeadlineTests
+        self.fixture=JournalDeadlineTests()
+        await self.fixture.asyncSetUp()
+        self.fixture.store.configuredCampaign=cleanCampaign(WALLET,"buyingBlocks")
+
+    async def asyncTearDown(self):
+        await self.fixture.asyncTearDown()
+
+    async def test_active_signed_intent_is_not_abandoned_by_receipt_poller(self):
+        f=self.fixture
+        await f.journal.create("i","s","BUY",f.tx,1)
+        await f.journal.reconcile()
+        row=f.store.db.execute("SELECT state FROM transactions WHERE intentId='i'").fetchone()
+        self.assertEqual(row[0],"SIGNED")
+
+    async def test_restart_abandons_only_proven_never_submitted_entry(self):
+        from wallet_transactions import TransactionJournal
+        f=self.fixture
+        await f.journal.create("i","s","BUY",f.tx,1)
+        restarted=TransactionJournal(f.store,f.journal.rpc,f.account,None)
+        await restarted.reconcile()
+        self.assertEqual(f.store.db.execute("SELECT state FROM transactions WHERE intentId='i'").fetchone()[0],"EXPIRED_UNSENT")
+
+    async def test_receipt_poll_cannot_abandon_intent_sent_during_read(self):
+        from unittest.mock import patch
+        from wallet_transactions import TransactionJournal
+        f=self.fixture
+        await f.journal.create("i","s","BUY",f.tx,1)
+        restarted=TransactionJournal(f.store,f.journal.rpc,f.account,None)
+        before=f.journal.rpc.call
+        async def rpc(method,params):
+            if method=="eth_getTransactionReceipt":
+                with patch("wallet_transactions.sendRaw",new=AsyncMock(return_value="0x"+"00"*32)):
+                    await restarted.broadcast("i")
+                return None
+            return await before(method,params)
+        restarted.rpc.call=rpc
+        await restarted.reconcile()
+        self.assertEqual(f.store.db.execute("SELECT state FROM transactions WHERE intentId='i'").fetchone()[0],"SENT")
+
+class SharedSchedulerTests(unittest.TestCase):
+    def test_ready_entries_bounded_and_waiting_probes_cannot_starve_sacrifices(self):
+        with TemporaryDirectory() as tmp:
+            store=ExecutionStore(Path(tmp)/"execution.sqlite3",configuredCampaign=cleanCampaign(WALLET,"buyingBlocks"))
+            try:
+                now=time.time()
+                for i in range(15):
+                    store.db.execute("INSERT INTO selections(selectionId,token,decisionAt,event,status) VALUES(?,?,?,?,?)",
+                        (str(i),"0x"+format(i+1,"040x"),now+i,"{}","PROBE_CONFIRMED" if i<10 else "LAMB_QUEUED"))
+                owner=object.__new__(LiveExecutor)
+                owner.store=store
+                owner.active=set()
+                owner.lamb=None
+                owner.entryDispatchCursor=None
+                owner.processEntry=AsyncMock()
+                calls=[]
+                def spawn(key,coro):
+                    calls.append(key)
+                    owner.active.add(key)
+                    coro.close()
+                owner.spawn=spawn
+                for _ in range(8):
+                    owner.active.clear()
+                    owner.scheduleCleanEntries()
+                    self.assertLessEqual(len(owner.active),4)
+                self.assertIn("ENTRY:14",calls)
+                self.assertEqual(set(calls),{"ENTRY:"+str(i) for i in range(15)})
+            finally:store.db.close()
