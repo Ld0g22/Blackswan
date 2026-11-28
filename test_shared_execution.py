@@ -152,3 +152,42 @@ class SharedSchedulerTests(unittest.TestCase):
                 self.assertIn("ENTRY:14",calls)
                 self.assertEqual(set(calls),{"ENTRY:"+str(i) for i in range(15)})
             finally:store.db.close()
+
+class SharedMonitorTests(unittest.TestCase):
+    def test_buying_block_snapshot_records_its_own_evidence(self):
+        from detector import EventJournal,decodeLog
+        from test_detector import logTemplate
+        from five_second_selector import SelectorStore,eligibleVenues
+        from monitor_snapshot import readSnapshot
+        from monitor_view import decisionCard
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"campaign.json").write_text(json.dumps(cleanCampaign(WALLET,"buyingBlocks")))
+            det=EventJournal(root/"detector.sqlite3")
+            sel=SelectorStore(root/"selector.sqlite3")
+            try:
+                ev=decodeLog(logTemplate("uniswapV4"))
+                det.append(ev)
+                v=eligibleVenues(ev)[0]
+                key=sel.create(ev,v,time.time())
+                sel.db.execute("INSERT INTO meta VALUES('selectorName','buyingBlocks')")
+                sel.decide(key,"PASS",dict(policyName="buyingBlocks",buyBlockCount=5,coverageComplete=True,
+                    decisionSeconds=30,minBuyingBlocks=3,maxBuyingBlocks=10,reason="buyingBlocksWithinRange"))
+                view=readSnapshot(root)
+                row=view["opportunities"][0]
+                self.assertEqual(row["buyBlockCount"],5)
+                self.assertEqual(row["policyName"],"buyingBlocks")
+                self.assertIn("BUYING BLOCKS",decisionCard(row,view["now"]).plain)
+                self.assertNotIn("MAX TRANSACTION SHARE",decisionCard(row,view["now"]).plain)
+                self.assertFalse(any("concentration progress errors" in x for x in view["warnings"]))
+            finally:
+                sel.db.close()
+                det.close()
+
+class PaidExitAttemptTests(unittest.TestCase):
+    def test_only_paid_reverts_count_as_failed_clean_attempts(self):
+        from live_executor import paidAttemptLimitReached
+        store=SimpleNamespace(configuredCampaign=cleanCampaign(WALLET,"buyingBlocks"))
+        self.assertFalse(paidAttemptLimitReached(store,[dict(state="EXPIRED_UNSENT")]*3))
+        self.assertFalse(paidAttemptLimitReached(store,[dict(state="CONFIRMED")]*3))
+        self.assertTrue(paidAttemptLimitReached(store,[dict(state="REVERTED")]*3))
