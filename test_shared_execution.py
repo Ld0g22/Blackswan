@@ -185,9 +185,31 @@ class SharedMonitorTests(unittest.TestCase):
                 det.close()
 
 class PaidExitAttemptTests(unittest.TestCase):
-    def test_only_paid_reverts_count_as_failed_clean_attempts(self):
+    def test_only_paid_transactions_count_when_allowance_still_insufficient(self):
         from live_executor import paidAttemptLimitReached
         store=SimpleNamespace(configuredCampaign=cleanCampaign(WALLET,"buyingBlocks"))
         self.assertFalse(paidAttemptLimitReached(store,[dict(state="EXPIRED_UNSENT")]*3))
-        self.assertFalse(paidAttemptLimitReached(store,[dict(state="CONFIRMED")]*3))
+        self.assertTrue(paidAttemptLimitReached(store,[dict(state="CONFIRMED")]*3))
         self.assertTrue(paidAttemptLimitReached(store,[dict(state="REVERTED")]*3))
+
+class SharedFundingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_low_native_balance_is_classified_before_swap_simulation(self):
+        from test_concentration_entry_timing import JournalDeadlineTests
+        f=JournalDeadlineTests()
+        await f.asyncSetUp()
+        try:
+            f.store.configuredCampaign=cleanCampaign(WALLET,"buyingBlocks")
+            methods=[]
+            old=f.journal.rpc.call
+            async def rpc(method,params):
+                methods.append(method)
+                if method=="eth_getBalance":return "0x0"
+                if method=="eth_call":raise RuntimeError("RPC_REVERT_OR_REJECTED")
+                return await old(method,params)
+            f.journal.rpc.call=rpc
+            with self.assertRaisesRegex(RuntimeError,"INSUFFICIENT_NATIVE_ETH_FOR_SWAP"):
+                await f.journal.create("i","s","BUY",f.tx,1)
+            self.assertNotIn("eth_call",methods)
+            f.account.sign_transaction.assert_not_called()
+        finally:
+            await f.asyncTearDown()
