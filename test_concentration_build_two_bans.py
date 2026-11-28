@@ -37,9 +37,11 @@ class ConcentrationEntryBanTests(unittest.TestCase):
             with self.subTest(kwargs=kwargs):
                 self.assertIsNone(self.reason(**kwargs))
 
-    def test_buying_blocks_unchanged(self):
-        self.assertIsNone(self.reason(token=BANNED, selector="buyingBlocks"))
-        self.assertIsNone(self.reason(fee=10000, spacing=200, sacrifice=False,
-                                      selector="buyingBlocks"))
+    def test_buying_blocks_uses_same_approved_exclusions(self):
+        self.assertEqual(self.reason(token=BANNED, selector="buyingBlocks"),
+                         "EXPERIMENT_BANNED_TOKEN_SUFFIX_7777")
+        self.assertEqual(self.reason(fee=10000, spacing=200, sacrifice=False,
+                                      selector="buyingBlocks"),
+                         "BANNED_V4_RUG_TEMPLATE_1PCT_200_ZERO_HOOK")
         self.assertEqual(self.reason(fee=10000, spacing=200, selector="buyingBlocks"),
                          "BANNED_V4_RUG_TEMPLATE_1PCT_200_ZERO_HOOK")

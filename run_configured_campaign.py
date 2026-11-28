@@ -42,13 +42,14 @@ def selectorCommand(config, root, python, env, detectorDb, selectorDb):
         str(python),"-u",str(root/"five_second_selector.py"),"run",
         "--env",str(env),"--detector-db",str(detectorDb),"--db",str(selectorDb),
         "--decision-seconds",str(selector["decisionSeconds"]),
+        "--min-buying-blocks",str(selector.get("minBuyingBlocks",3)),
         *([] if selector["maxBuyingBlocks"] is None else [
             "--max-buying-blocks",str(selector["maxBuyingBlocks"])]),
     ]
 
 
-def selectorReady(selectorDb):
-    """A concentration selector is ready only after actual chain-ID validation."""
+def selectorReady(selectorDb, selectorName="concentration", startedAt=0, expectedPid=None):
+    """Require the expected selector's live, chain-verified heartbeat."""
     if not Path(selectorDb).is_file():
         return False
     try:
@@ -56,9 +57,12 @@ def selectorReady(selectorDb):
             f"file:{Path(selectorDb).resolve()}?mode=ro",uri=True,timeout=.5
         ) as db:
             metadata=dict(db.execute("SELECT key,value FROM meta"))
-        return (metadata.get("selectorName")=="concentration"
+        heartbeat=float(metadata.get("selectorHeartbeat",0))
+        return (metadata.get("selectorName")==selectorName
                 and metadata.get("selectorReady")=="1"
-                and time.time()-float(metadata.get("selectorHeartbeat",0))<10)
+                and heartbeat>=startedAt
+                and 0 <= time.time()-heartbeat<10
+                and (expectedPid is None or metadata.get("selectorPid")==str(expectedPid)))
     except (sqlite3.Error,ValueError,TypeError,OverflowError):
         return False
 
@@ -103,14 +107,12 @@ def startOrResume(args,root):
         directory=args.run_dir.expanduser().resolve()
         config=validateCampaign(json.loads((directory/"campaign.json").read_text()))
         requireIdentity(directory,config)
-    if config["schemaVersion"]!=4:
-        raise ValueError("LEGACY_CAMPAIGN_USE_PINNED_REVISION_b5e4a69")
-    # This branch is based on concentration. Do not silently substitute its
-    # historical buying-block defaults for the independent 3–10 block build.
-    if config["selector"]["name"]!="concentration":
-        raise ValueError("BUYING_BLOCK_CLEAN_PORT_NOT_VERIFIED_USE_INDEPENDENT_BUILD")
     if not args.arm_live:
         raise ValueError("LIVE_TRADING_REQUIRES_EXPLICIT_--arm-live")
+    if config["schemaVersion"]!=4:
+        raise ValueError("LEGACY_CAMPAIGN_USE_PINNED_REVISION")
+    if config["selector"]["name"]=="buyingBlocks" and "minBuyingBlocks" not in config["selector"]:
+        raise ValueError("NEW_BUYING_BLOCK_CAMPAIGN_REQUIRES_EXPLICIT_RANGE")
     if args.env is None:
         raise ValueError("EXPLICIT_NEW_ALCHEMY_ENV_REQUIRED")
     requireSameNewCredentials(args.env,args.credentials_source)
@@ -158,12 +160,13 @@ def startOrResume(args,root):
                 if detector.poll() is not None:
                     raise RuntimeError("DETECTOR_STARTUP_FAILED")
                 time.sleep(.05)
+            selectorStartedAt=time.time()
             selector=startWorker("SELECTOR",selectorCommand(
                 config,root,python,env,detDb,selDb),messages)
             workers.append(selector)
-            while (not selDb.is_file() or
-                   (config["selector"]["name"]=="concentration" and
-                    not selectorReady(selDb))):
+            selectorName=config["selector"]["name"]
+            expectedPid=selector.pid if selectorName=="buyingBlocks" else None
+            while not selectorReady(selDb,selectorName,selectorStartedAt,expectedPid):
                 drain(messages)
                 if selector.poll() is not None:
                     raise RuntimeError("SELECTOR_STARTUP_FAILED_OR_WRONG_CHAIN")
@@ -235,7 +238,7 @@ def main():
     parser.add_argument("--config",type=Path)
     parser.add_argument("--wallet-address")
     parser.add_argument("--micro-test",action="store_true",help="Template only: 1 x £0.05 main, 1 x £0.01 sacrifice, nominal £0.06 cap; excludes gas")
-    parser.add_argument("--selector",choices=("buyingBlocks","concentration"),default="concentration",help="New campaign template selector only")
+    parser.add_argument("--selector",choices=("buyingBlocks","concentration"),help="New campaign template selector only")
     parser.add_argument("--arm-live",action="store_true")
     parser.add_argument("--run-dir",type=Path)
     parser.add_argument("--env",type=Path,help="Explicit verified NEW Alchemy environment")
@@ -248,7 +251,7 @@ def main():
         if args.command=="template":
             if args.config is None or args.wallet_address is None:
                 parser.error("template requires --config and --wallet-address")
-            config=cleanCampaign(args.wallet_address,args.selector)
+            config=cleanCampaign(args.wallet_address,args.selector or "concentration")
             if args.micro_test:
                 config["main"]={"stakeGbp":"0.05","maxPurchases":1}
                 config["limits"]={"maxSacrifices":1,"maxNominalSpendGbp":"0.06"}
@@ -299,7 +302,7 @@ def main():
                                   "workerState":meta.get("workerState"),
                                   "version":meta.get("campaignVersion")},indent=2))
             return
-        if args.selector!="concentration":
+        if args.selector is not None:
             parser.error("--selector is for template generation; campaign start/resume reads the frozen config")
         startOrResume(args,Path(__file__).resolve().parent)
     except (ValueError,RuntimeError,OSError,KeyError,json.JSONDecodeError,sqlite3.Error) as exc:
