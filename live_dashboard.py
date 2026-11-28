@@ -287,7 +287,12 @@ def snapshot(directory,now=None):
         se=opened['selector']
         if se:
             try:
+                selectorMeta=dict(se.execute('SELECT key,value FROM meta'))
                 out['selector']=dict(
+                    policyName=selectorMeta.get('selectorName'),
+                    decisionSeconds=selectorMeta.get('decisionSeconds'),
+                    minBuyingBlocks=selectorMeta.get('minBuyingBlocks','3'),
+                    maxBuyingBlocks=selectorMeta.get('maxBuyingBlocks'),
                     decisions={r['status']:r['count'] for r in rows(se,
                         'SELECT status,COUNT(*) count FROM decisions GROUP BY status')},
                     launches={r['state']:r['count'] for r in rows(se,
@@ -295,6 +300,17 @@ def snapshot(directory,now=None):
                     cursor=number(value(se,"SELECT value FROM meta WHERE key='detectorCursor'",default=0)),
                     last=value(se,'SELECT decisionAt FROM decisions ORDER BY seq DESC LIMIT 1',default=None),
                     revoked=value(se,'SELECT COUNT(*) FROM revocations'))
+                if selectorMeta.get('selectorName')=='buyingBlocks':
+                    latest=[]
+                    for item in rows(se,'SELECT tokenKey,status,decisionAt,data FROM decisions ORDER BY seq DESC LIMIT 8'):
+                        try:
+                            evidence=json.loads(item.pop('data'))
+                            latest.append(dict(token=item['tokenKey'].split(':',1)[-1],
+                                status=item['status'],decisionAt=item['decisionAt'],
+                                count=evidence.get('buyBlockCount'),reason=evidence.get('reason','—')))
+                        except (ValueError,TypeError,AttributeError):
+                            out['warnings'].append('Invalid selector decision evidence')
+                    out['selector']['recent']=latest
             except sqlite3.Error as exc:
                 out['warnings'].append('selector read error: '+str(exc)[:130])
         if out['selector'] and out['detector']:
@@ -541,6 +557,19 @@ def card_pipeline(view):
     t.add_row(f"Alchemy estimated CU/24h: {int(cu):,} / 1,000,000" if cu is not None else 'Alchemy CU: —',
               f"Bought selections: {counts.get('BOUGHT',0)}  Skipped: {counts.get('SKIPPED',0)}")
     return panel('PIPELINE HEALTH • DETECTOR & SELECTOR UNCHANGED',t,'bright_green')
+
+
+def card_buying_blocks(view):
+    t=Table(expand=True,box=box.SIMPLE,show_edge=False,padding=(0,1))
+    for heading in ('AGE','TOKEN','BLOCKS','DECISION','REASON'):
+        t.add_column(heading,no_wrap=(heading!='REASON'))
+    for item in view['selector'].get('recent',[]):
+        t.add_row(age(item['decisionAt'],view['now']),item['token'],
+                  str(item['count']) if item['count'] is not None else '—',
+                  item['status'],str(item['reason']))
+    if not view['selector'].get('recent'):
+        t.add_row('—','No selector decisions','—','—','—')
+    return panel('BUYING BLOCK SELECTOR • RECENT EVIDENCE',t,'bright_blue')
 
 
 def card_alerts(view):

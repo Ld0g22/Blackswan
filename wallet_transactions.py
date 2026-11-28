@@ -58,6 +58,7 @@ class TransactionJournal:
         self.lock = asyncio.Lock()
         self.lastCheck = 0.0
         self.broadcasting=set()
+        self.createdHere=set()  # Only restart recovery may abandon an unsent intent.
 
     async def rpcCall(self, method, params):
         return await self.rpc.call(method, params)
@@ -97,24 +98,46 @@ class TransactionJournal:
                 raise ValueError('No recipient contract')
             call={'from':tx['from'],'to':tx['to'],'data':tx.get('data','0x'),
                   'value':hex(tx.get('value',0))}
-            chain,code,_,gas=await parallelReads(
-                self.rpcCall('eth_chainId',[]),
-                self.rpcCall('eth_getCode',[tx['to'],'latest']),
-                self.rpcCall('eth_call',[call,'latest']),
-                self.rpcCall('eth_estimateGas',[call]))
-            if int(chain,16)!=CHAIN_ID:raise RuntimeError('WRONG_CHAIN')
-            if not code or code=='0x':raise RuntimeError('TARGET_CONTRACT_HAS_NO_CODE')
-            self.requireDeadline(deadlineAt)
-            reads=[self.rpcCall('eth_getBlockByNumber',['latest',False]),
-                self.rpcCall('eth_maxPriorityFeePerGas',[]),
-                self.rpcCall('eth_getTransactionCount',[tx['from'],'pending']),
-                self.rpcCall('eth_getBalance',[tx['from'],'latest'])]
             if cleanTiming(self.store):
-                reads.append(self.rpcCall('eth_getTransactionCount',[tx['from'],'latest']))
-            values=await parallelReads(*reads)
-            block,suggestedPriority,nonceRaw,balance=values[:4]
-            if cleanTiming(self.store) and int(nonceRaw,16)!=int(values[4],16):
-                raise RuntimeError('WALLET_EXTERNAL_TRANSACTION_PENDING')
+                # Read actual native funds before simulating a value-bearing
+                # transaction, so insufficient principal is never mislabeled
+                # as a broken router or absent route.
+                chain,code,balance,nonceRaw,latestNonce=await parallelReads(
+                    self.rpcCall('eth_chainId',[]),
+                    self.rpcCall('eth_getCode',[tx['to'],'latest']),
+                    self.rpcCall('eth_getBalance',[tx['from'],'latest']),
+                    self.rpcCall('eth_getTransactionCount',[tx['from'],'pending']),
+                    self.rpcCall('eth_getTransactionCount',[tx['from'],'latest']))
+                if int(chain,16)!=CHAIN_ID:raise RuntimeError('WRONG_CHAIN')
+                if not code or code=='0x':raise RuntimeError('TARGET_CONTRACT_HAS_NO_CODE')
+                if int(nonceRaw,16)!=int(latestNonce,16):
+                    raise RuntimeError('WALLET_EXTERNAL_TRANSACTION_PENDING')
+                if int(balance,16)<tx.get('value',0):
+                    raise RuntimeError('INSUFFICIENT_NATIVE_ETH_FOR_SWAP')
+                _,gas,block,suggestedPriority=await parallelReads(
+                    self.rpcCall('eth_call',[call,'latest']),
+                    self.rpcCall('eth_estimateGas',[call]),
+                    self.rpcCall('eth_getBlockByNumber',['latest',False]),
+                    self.rpcCall('eth_maxPriorityFeePerGas',[]))
+            else:
+                chain,code,_,gas=await parallelReads(
+                    self.rpcCall('eth_chainId',[]),
+                    self.rpcCall('eth_getCode',[tx['to'],'latest']),
+                    self.rpcCall('eth_call',[call,'latest']),
+                    self.rpcCall('eth_estimateGas',[call]))
+                if int(chain,16)!=CHAIN_ID:raise RuntimeError('WRONG_CHAIN')
+                if not code or code=='0x':raise RuntimeError('TARGET_CONTRACT_HAS_NO_CODE')
+                self.requireDeadline(deadlineAt)
+                reads=[self.rpcCall('eth_getBlockByNumber',['latest',False]),
+                    self.rpcCall('eth_maxPriorityFeePerGas',[]),
+                    self.rpcCall('eth_getTransactionCount',[tx['from'],'pending']),
+                    self.rpcCall('eth_getBalance',[tx['from'],'latest'])]
+                if cleanTiming(self.store):
+                    reads.append(self.rpcCall('eth_getTransactionCount',[tx['from'],'latest']))
+                values=await parallelReads(*reads)
+                block,suggestedPriority,nonceRaw,balance=values[:4]
+                if cleanTiming(self.store) and int(nonceRaw,16)!=int(values[4],16):
+                    raise RuntimeError('WALLET_EXTERNAL_TRANSACTION_PENDING')
             tx['gas']=int(gas,16)*125//100+15000
             tx.update(eip1559FeeFields(block,suggestedPriority))
             nonce=int(nonceRaw,16)
@@ -148,6 +171,7 @@ class TransactionJournal:
             except BaseException:
                 if self.store.db.in_transaction:self.store.db.rollback()
                 raise
+            self.createdHere.add(intentId)
             return dict(self.store.db.execute('SELECT * FROM transactions WHERE intentId=?',(intentId,)).fetchone())
 
     async def broadcast(self,intentId):
@@ -222,6 +246,12 @@ class TransactionJournal:
                 receipt=await self.rpcCall('eth_getTransactionReceipt',[row['txHash']])
             except RuntimeError:
                 continue
+            # A send can finish while the receipt RPC is in flight. Never
+            # make a transition based on the pre-await row.
+            current=self.store.db.execute('SELECT * FROM transactions WHERE intentId=?',(row['intentId'],)).fetchone()
+            if current is None or current['state'] not in ('SIGNED','SENT','UNCERTAIN','REJECTED','STUCK'):
+                continue
+            row=current
             if receipt:
                 if cleanTiming(self.store) and (receipt.get('transactionHash','').lower()!=row['txHash'].lower()
                         or receipt.get('from','').lower()!=self.account.address.lower()
@@ -242,7 +272,9 @@ class TransactionJournal:
                 continue
             elif cleanTiming(self.store) and row['kind'] in ('BUY','PROBE_BUY'):
                 if row['state']=='SIGNED' and not row['lastBroadcast']:
-                    self.store.db.execute("UPDATE transactions SET state='EXPIRED_UNSENT',reason='RESTART_UNSIGNED_INTENT' WHERE intentId=?",(row['intentId'],))
+                    if row['intentId'] not in self.createdHere:
+                        self.store.db.execute("UPDATE transactions SET state='EXPIRED_UNSENT',reason='RESTART_UNSIGNED_INTENT' WHERE intentId=? AND state='SIGNED' AND lastBroadcast=0",(row['intentId'],))
+                    continue
                 # Report an unresolved submission without resending, freeing its
                 # nonce, or declaring failure. Receipts remain authoritative.
                 elif now-row['createdAt']>120 and row['state']!='STUCK':

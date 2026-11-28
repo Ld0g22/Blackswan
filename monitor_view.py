@@ -120,7 +120,7 @@ def viewBanner(view,screen):
     chainLabel=("CHAIN "+str(chainVerified)+" (SELECTOR RPC)" if chainVerified else
                 "CHAIN "+str(chainConfig)+" (CONFIG)" if chainConfig else
                 "CHAIN UNVERIFIED")
-    top=line(Text("BLACK SWAN  •  CONCENTRATION CONTROL ROOM",style="bold cyan"),
+    top=line(Text("BLACK SWAN  •  SHARED CONTROL ROOM",style="bold cyan"),
         "   ",Text("READ ONLY",style="bold green"),"   ",
         Text("SCREEN "+screen.upper(),style="bold white"),"  ",timestamp,"\n")
     top+=idLine("RUN",view.get("directory"))
@@ -196,11 +196,11 @@ def policyCard(view):
     a+=words("Sacrifice",f"{show(s.get('enabled'))}  £{show(s.get('stakeGbp'))}")
     wait=s.get("wait") or {}
     a+=words("Survival wait",f"{show(wait.get('value'))} {show(wait.get('unit'))}")
-    a+=words("Sacrifice / main deadlines",f"{show(execution.get('sacrificeDeadlineSeconds'))}s / {show(execution.get('entryDeadlineSeconds'))}s")
+    a+=words("Sacrifice / main deadlines",f"{show(execution.get('sacrificeDeadlineSeconds'))}s / {show(execution.get('entryDeadlineSeconds'))}s" if execution else "No local entry deadlines")
     if selector.get("name")=="concentration":
         a+=words("Concentration",f"{show(selector.get('windowSeconds'))}s first trade | ≤{selector.get('maxLargestBuyTransactionShareBps',0)/100:g}% largest tx")
     elif selector.get("name")=="buyingBlocks":
-        a+=words("Buying-block policy",f"{show(selector.get('decisionSeconds'))}s | maximum buying blocks {show(selector.get('maxBuyingBlocks'))}")
+        a+=words("Buying-block policy",f"{show(selector.get('decisionSeconds'))}s | {selector.get('minBuyingBlocks',3)}–{show(selector.get('maxBuyingBlocks'))} buying blocks")
     else:
         a+=words("Selector policy","NO VALIDATED SELECTOR CONFIG")
     a+=words("Exits"," | ".join(str(e.get("percent"))+"% @ "+str(e.get("multiple"))+"×"
@@ -220,14 +220,20 @@ def decisionCard(row,now):
             "  |  ",Text("EXECUTION  ",style="cyan"),
             safeText(row.get("executionStatus") or "NOT CONSUMED",emphasis(row.get("executionStatus"))),"\n")
     a+=words("WHY NOT BOUGHT / OUTCOME",row.get("whyNotBought"),emphasis(status) if status=="FAIL" else "white")
-    a+=words("MAX TRANSACTION SHARE",str(row.get("largestSharePct"))+"%" if row.get("largestSharePct") is not None else "NO DATA")
-    a+=words("BUYS / SWAPS / COMPLETE",f"{show(row.get('buyTransactionCount'))} / {show(row.get('observedSwapCount'))} / {show(row.get('coverageComplete'))}")
-    a+=words("FIRST TRADE / WINDOW END",f"{timeUtc(row.get('firstTradeAt'))} / {timeUtc(row.get('windowEndAt'))}")
-    a+=words("DECISION / LAG",f"{timeUtc(row.get('decisionAt'))} / {show(row.get('decisionLagSeconds'))} s")
-    if row.get("totalBuyBaseRaw") is not None:
-        a+=words("RAW BUY / LARGEST",show(row.get("totalBuyBaseRaw"))+" / "+show(row.get("largestBuyBaseRaw")))
-    if row.get("largestBuyTx"):
-        a+=idLine("BIGGEST BUY TX",row["largestBuyTx"])
+    if row.get("policyName")=="buyingBlocks":
+        a+=words("BUYING BLOCKS / COMPLETE",f"{show(row.get('buyBlockCount'))} / {show(row.get('coverageComplete'))}")
+        a+=words("REQUIRED RANGE",f"{show(row.get('minBuyingBlocks'))}–{show(row.get('maxBuyingBlocks'))}")
+        a+=words("LAUNCH / WINDOW END",f"{timeUtc(row.get('launchAt'))} / {timeUtc(row.get('windowEndAt'))}")
+        a+=words("DECISION",timeUtc(row.get('decisionAt')))
+    else:
+        a+=words("MAX TRANSACTION SHARE",str(row.get("largestSharePct"))+"%" if row.get("largestSharePct") is not None else "NO DATA")
+        a+=words("BUYS / SWAPS / COMPLETE",f"{show(row.get('buyTransactionCount'))} / {show(row.get('observedSwapCount'))} / {show(row.get('coverageComplete'))}")
+        a+=words("FIRST TRADE / WINDOW END",f"{timeUtc(row.get('firstTradeAt'))} / {timeUtc(row.get('windowEndAt'))}")
+        a+=words("DECISION / LAG",f"{timeUtc(row.get('decisionAt'))} / {show(row.get('decisionLagSeconds'))} s")
+        if row.get("totalBuyBaseRaw") is not None:
+            a+=words("RAW BUY / LARGEST",show(row.get("totalBuyBaseRaw"))+" / "+show(row.get("largestBuyBaseRaw")))
+        if row.get("largestBuyTx"):
+            a+=idLine("BIGGEST BUY TX",row["largestBuyTx"])
     if row.get("revokeReason"):
         a+=words("REORG REVOCATION",row["revokeReason"],"bold red")
     if row.get("selectorReason") and row.get("selectorReason")!=row.get("whyNotBought"):
@@ -245,8 +251,8 @@ def decisionList(view,maxRows=None,offset=0):
         cards.append(panel("DECISION "+show(row.get("status")),decisionCard(row,view["now"]),
                            "red" if row.get("status") in ("FAIL","UNKNOWN") else "green" if row.get("status")=="PASS" else "yellow"))
     if not cards:
-        cards=[Text("No concentration decisions yet. Detector/selector can be waiting for a first-trade window.",style="yellow")]
-    return panel(f"CONCENTRATION DECISIONS / OPPORTUNITIES • {offset+1 if shown else 0}–{offset+len(shown)} of {count}",
+        cards=[Text("No selector decisions yet. Waiting for the configured observation window.",style="yellow")]
+    return panel(f"SELECTOR DECISIONS / OPPORTUNITIES • {offset+1 if shown else 0}–{offset+len(shown)} of {count}",
                  Group(*cards),"magenta")
 
 
