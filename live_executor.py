@@ -57,10 +57,10 @@ def nextInterval(lastGrowth, now):
 
 
 def paidAttemptLimitReached(store,attempts):
-    """Retain the existing paid-revert protection, not an arbitrary count
-    of abandoned, confirmed or never-submitted orders."""
+    """Preserve paid-attempt protection when a sale or approval is still
+    required. Never count a proven unsubmitted intent as a paid attempt."""
     if cleanTiming(store):
-        return sum(t['state']=='REVERTED' for t in attempts)>=3
+        return sum(t['state'] in ('REVERTED','CONFIRMED') for t in attempts)>=3
     return len(attempts)>=3
 
 
@@ -1274,7 +1274,7 @@ class LiveExecutor:
                 action='APPROVE_'+approval[0]+'_'+approval[2].lower()
                 history=self.store.transactions(selectionId,action)
                 if any(t['state'] in ('SIGNED','SENT','UNCERTAIN','REJECTED','STUCK') for t in history):return
-                if paidAttemptLimitReached(self.store,history):raise RuntimeError('TOKEN_APPROVAL_REVERT_LIMIT_REACHED' if clean else 'TOKEN_APPROVAL_RETRIES_EXHAUSTED')
+                if paidAttemptLimitReached(self.store,history):raise RuntimeError('TOKEN_APPROVAL_PAID_ATTEMPT_LIMIT_REACHED' if clean else 'TOKEN_APPROVAL_RETRIES_EXHAUSTED')
                 approvalTx=self.swaps.buildApproval(approval)
                 intent='approve:'+selectionId+':'+action+':'+str(len(history)+1)
                 if manual and manual.active(selectionId):return
@@ -1284,7 +1284,7 @@ class LiveExecutor:
                 print('APPROVAL',token,approval[0],approval[2],'state='+str(state),flush=True)
                 return
             if paidAttemptLimitReached(self.store,attempts):
-                raise RuntimeError('SALE_REVERT_LIMIT_REACHED' if clean else 'SALE_RETRIES_EXHAUSTED')
+                raise RuntimeError('SALE_PAID_ATTEMPT_LIMIT_REACHED' if clean else 'SALE_RETRIES_EXHAUSTED')
             swapTx=self.swaps.build(quote,amount,self.tx.account.address)
             intent='sell:'+selectionId+':'+str(stage)+':'+str(len(attempts)+1)
             if manual and manual.active(selectionId):return
